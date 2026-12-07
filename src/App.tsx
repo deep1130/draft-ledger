@@ -411,7 +411,16 @@ function App() {
             <td className="odds-cell-td"><div className="odds-cell">{top.map(({ pick: pickNumber, chance, range }) => <span className={`odds-pill ${pickNumber <= nonPlayoffCount ? 'odds-lottery' : ''}`} key={pickNumber}><b>{String(pickNumber).padStart(2, '0')}</b><span>{formatChance(chance)}</span><small>{range.high - range.low < 0.0001 && chance >= 0.9999 ? 'LOCKED' : `${formatChance(range.low)}–${formatChance(range.high)}`}</small></span>)}</div></td>
             <td className="numeric-cell xpick-cell"><span className={`xpick-pill ${inLottery ? 'xpick-lottery' : ''}`}>{team.expectedPick.toFixed(1)}</span></td>
             <td className="numeric-cell proj-maxpf-cell">{formatNumber(team.maxPf)}</td>
-            <td className="numeric-cell curr-maxpf-cell">{formatNumber(team.currentMaxPf)}</td>
+            <td
+              className="numeric-cell curr-maxpf-cell"
+              title={team.liveWeekMaxPf > 0 && data
+                ? (data.lastScoredWeek > 0
+                  ? `${formatNumber(team.currentMaxPf - team.liveWeekMaxPf)} through Wk ${data.lastScoredWeek} + ${formatNumber(team.liveWeekMaxPf)} live Wk ${Math.min(currentWeek, regularSeasonEnd)} Max PF`
+                  : `${formatNumber(team.liveWeekMaxPf)} live Wk ${Math.min(currentWeek, regularSeasonEnd)} Max PF`)
+                : undefined}
+            >
+              {formatNumber(team.currentMaxPf)}
+            </td>
           </tr>{isExpanded && <tr className="team-detail-row"><td colSpan={8}><TeamBreakdownPanel team={team} lastScoredWeek={data?.lastScoredWeek ?? 0} regularSeasonEnd={regularSeasonEnd} /></td></tr>}</Fragment> })}
           {!data && <tr><td colSpan={8} className="empty-cell">{busy ? <><RefreshCw size={16} className="spin" /> Loading live league data…</> : <div className="empty-league-prompt"><p>Enter your Sleeper League ID or @username above to generate live draft pick projections.</p></div>}</td></tr>}{data && visiblePicks.length === 0 && <tr><td colSpan={8} className="empty-cell">No teams match “{search}”.</td></tr>}
         </tbody></table></div>}

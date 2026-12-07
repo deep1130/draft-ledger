@@ -43,6 +43,7 @@ export interface ProjectedPick {
   record: string
   maxPf: number
   currentMaxPf: number
+  liveWeekMaxPf: number
   pick: number
   expectedPick: number
   pickHolder: string
@@ -2314,6 +2315,46 @@ function buildSeasonContributors(data: LeagueData, roster: SleeperRoster): Playe
     .slice(0, 8)
 }
 
+function computeLiveUnscoredMaxPf(
+  data: LeagueData,
+  firstSimWeek: number,
+  regularEnd: number,
+  slots: readonly string[],
+): Map<number, number> {
+  const liveAddedByRoster = new Map<number, number>()
+  const maxLiveWeek = Math.min(regularEnd, data.currentWeek)
+  for (let week = firstSimWeek; week <= maxLiveWeek; week += 1) {
+    const feed = data.weeks[week]
+    if (!feed?.matchups?.length) continue
+    for (const matchup of feed.matchups) {
+      const pointsMap = matchup.players_points ?? {}
+      const candidateIds = new Set<string>([
+        ...(matchup.players ?? []),
+        ...Object.keys(pointsMap),
+      ])
+      const candidates = [...candidateIds]
+        .filter((id) => id && id !== '0')
+        .map((id) => {
+          const rawPts = pointsMap[id]
+          const pts = typeof rawPts === 'number' && Number.isFinite(rawPts) ? rawPts : 0
+          return {
+            id,
+            player: data.players[id],
+            points: pts,
+          }
+        })
+      const weekOptimal = selectOptimalLineup(candidates, slots).total
+      if (weekOptimal > 0) {
+        liveAddedByRoster.set(
+          matchup.roster_id,
+          (liveAddedByRoster.get(matchup.roster_id) ?? 0) + weekOptimal,
+        )
+      }
+    }
+  }
+  return liveAddedByRoster
+}
+
 export function projectDraftOrder(data: LeagueData): ProjectedPick[] {
   const league = data.league
   const count = data.rosters.length
@@ -2399,6 +2440,7 @@ export function projectDraftOrder(data: LeagueData): ProjectedPick[] {
           record: ties ? `${wins}-${losses}-${ties}` : `${wins}-${losses}`,
           maxPf: currMax,
           currentMaxPf: currMax,
+          liveWeekMaxPf: 0,
           pick: slot,
           expectedPick: slot,
           pickHolder: holder ? teamName(data, holder) : `Team ${pickHolderId}`,
@@ -3049,6 +3091,8 @@ export function projectDraftOrder(data: LeagueData): ProjectedPick[] {
     hasLeagueMedianMatch,
   )
 
+  const liveUnscoredMaxPfByRoster = computeLiveUnscoredMaxPf(data, firstSimWeek, regularEnd, slots)
+
   const enginePriorWeights = [
     ...MODELS.map((model) => model.priorWeight),
     ANALYTICAL_ENGINE_PRIOR_WEIGHT,
@@ -3079,12 +3123,15 @@ export function projectDraftOrder(data: LeagueData): ProjectedPick[] {
     const wins = num(team.roster.settings.wins)
     const losses = num(team.roster.settings.losses)
     const ties = num(team.roster.settings.ties)
+    const baseMaxPf = baseMaxPfByRoster.get(team.roster.roster_id) ?? 0
+    const liveWeekMaxPf = liveUnscoredMaxPfByRoster.get(team.roster.roster_id) ?? 0
     return {
       roster: team.roster,
       name: team.name,
       record: ties ? `${wins}-${losses}-${ties}` : `${wins}-${losses}`,
       maxPf: team.sumSimulatedMaxPf / Math.max(1, totalWeightedSimulations),
-      currentMaxPf: baseMaxPfByRoster.get(team.roster.roster_id) ?? 0,
+      currentMaxPf: baseMaxPf + liveWeekMaxPf,
+      liveWeekMaxPf,
       pickHolder: holder ? teamName(data, holder) : `Team ${pickHolderId}`,
       pickHolderId,
       probabilities,
