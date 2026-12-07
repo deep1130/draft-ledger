@@ -71,6 +71,7 @@ export interface Matchup {
 export interface WeekFeed {
   matchups: Matchup[]
   projections: Record<string, StatLine>
+  stats?: Record<string, StatLine>
   byes: string[]
   gameStates: Record<string, 'pre' | 'in' | 'post'>
   gameProgress: Record<string, number>
@@ -121,6 +122,7 @@ interface NflState {
   week?: number
   leg?: number
   season?: string
+  season_type?: string
   league_season?: string
 }
 
@@ -371,15 +373,24 @@ export async function fetchUserLeagues(usernameOrId: string, signal?: AbortSigna
     .sort((a, b) => Number(b.isDynasty) - Number(a.isDynasty) || a.name.localeCompare(b.name))
 }
 
-async function getWeekFeed(leagueId: string, season: string, week: number, signal?: AbortSignal): Promise<WeekFeed> {
+async function getWeekFeed(
+  leagueId: string,
+  season: string,
+  week: number,
+  includeLiveStats: boolean,
+  signal?: AbortSignal,
+): Promise<WeekFeed> {
   const scoreboardUrl = `https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?seasontype=2&week=${week}&year=${season}`
   const catchNonAbort = <T,>(fallback: T) => (err: unknown): T => {
     if (signal?.aborted) throw err
     return fallback
   }
-  const [matchups, projections, scoreboard] = await Promise.all([
+  const [matchups, projections, stats, scoreboard] = await Promise.all([
     getJson<Matchup[]>(`${SLEEPER_API}/league/${leagueId}/matchups/${week}`, signal).catch(catchNonAbort<Matchup[]>([])),
     getJson<Record<string, StatLine>>(`${SLEEPER_API}/projections/nfl/regular/${season}/${week}?season_type=regular`, signal).catch(catchNonAbort<Record<string, StatLine>>({})),
+    includeLiveStats
+      ? getJson<Record<string, StatLine>>(`${SLEEPER_API}/stats/nfl/regular/${season}/${week}?season_type=regular`, signal).catch(catchNonAbort<Record<string, StatLine>>({}))
+      : Promise.resolve<Record<string, StatLine>>({}),
     getJson<EspnScoreboard>(scoreboardUrl, signal).catch(catchNonAbort<EspnScoreboard>({})),
   ])
   const byes = (scoreboard.week?.teamsOnBye ?? [])
@@ -427,7 +438,7 @@ async function getWeekFeed(leagueId: string, season: string, week: number, signa
   const finalByes = byes.length > 0 || eventCount < 10 || eventCount >= 16
     ? byes
     : NFL_TEAMS.filter((team) => !scheduledTeams.has(team))
-  return { matchups, projections, byes: finalByes, gameStates, gameProgress }
+  return { matchups, projections, stats, byes: finalByes, gameStates, gameProgress }
 }
 
 export async function loadLeagueData(leagueId: string, signal?: AbortSignal): Promise<LeagueData> {
@@ -439,13 +450,30 @@ export async function loadLeagueData(leagueId: string, signal?: AbortSignal): Pr
     getJson<NflState>(`${SLEEPER_API}/state/nfl`, signal),
   ])
   const season = league.season || nflState.league_season || nflState.season || String(new Date().getFullYear())
-  const currentWeek = Math.min(18, Math.max(1, nflState.week ?? (Number(league.settings.leg) || 1)))
-  const rawLastScored = Number(league.settings.last_scored_leg)
-  const lastScoredWeek = Number.isFinite(rawLastScored) && rawLastScored >= 0
-    ? Math.min(18, rawLastScored)
-    : Math.max(0, currentWeek - 1)
   const playoffStart = Number(league.settings.playoff_week_start) || 15
   const regularEnd = Math.min(18, Math.max(1, playoffStart - 1))
+  const rawLastScored = league.settings.last_scored_leg
+  const parsedLastScored =
+    rawLastScored !== null && rawLastScored !== undefined && rawLastScored !== ''
+      ? Number(rawLastScored)
+      : NaN
+  const isDifferentSeason = Boolean(league.season && nflState.season && league.season !== nflState.season)
+  const isArchivedOrPostseason =
+    league.status === 'complete' ||
+    isDifferentSeason ||
+    nflState.season_type === 'post' ||
+    nflState.season_type === 'off'
+  const rawCurrentWeek = isArchivedOrPostseason
+    ? Math.max(
+      regularEnd,
+      Number.isFinite(parsedLastScored) ? parsedLastScored : 0,
+      Number(league.settings.leg) || 0,
+    )
+    : (nflState.week ?? (Number(league.settings.leg) || 1))
+  const currentWeek = Math.min(18, Math.max(1, rawCurrentWeek))
+  const lastScoredWeek = Number.isFinite(parsedLastScored) && parsedLastScored >= 0
+    ? Math.min(18, parsedLastScored)
+    : (league.status === 'complete' || isDifferentSeason ? regularEnd : Math.max(0, currentWeek - 1))
   const firstActiveWeek = Math.max(1, lastScoredWeek + 1)
   const lastWeek = regularEnd
   const completedCount = Math.min(regularEnd, Math.max(0, lastScoredWeek))
@@ -453,7 +481,7 @@ export async function loadLeagueData(leagueId: string, signal?: AbortSignal): Pr
   const [weekEntries, historicEntries, players] = await Promise.all([
     Promise.all(Array.from({ length: Math.max(0, lastWeek - firstActiveWeek + 1) }, async (_, index) => {
       const week = firstActiveWeek + index
-      return [week, await getWeekFeed(leagueId, season, week, signal)] as const
+      return [week, await getWeekFeed(leagueId, season, week, week <= currentWeek, signal)] as const
     })),
     Promise.all(Array.from({ length: completedCount }, async (_, index) => {
       const week = index + 1

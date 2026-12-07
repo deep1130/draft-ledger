@@ -440,13 +440,13 @@ function createRandomSource(seed: number): RandomSource {
 
 function sampleGamma(shape: number, rng: RandomSource): number {
   if (!(shape > 0) || !Number.isFinite(shape)) return 0
-  if (shape >= 0.35) {
-    // Wilson-Hilferty cube-root Gamma transform: matches Gamma mean, variance, and right skew with O(1) ops.
+  if (shape >= 1.0) {
+    // Wilson-Hilferty cube-root Gamma transform for k >= 1: <0.15% mean discrepancy with O(1) branchless ops.
     const inv9 = 1 / (9 * shape)
     const v = 1 - inv9 + rng.normal() * Math.sqrt(inv9)
     return v > 0 ? shape * v * v * v : 0
   }
-  // Very small shape (< 0.35): exact Ahrens-Dieter / Marsaglia reduction from shape + 1 >= 1.
+  // Small shape (0 < k < 1): exact Ahrens-Dieter / Marsaglia reduction from shape + 1 >= 1 (zero mean bias).
   const d = shape + 1 - 1 / 3
   const c = 1 / Math.sqrt(9 * d)
   let gammaPlusOne = 0
@@ -482,6 +482,20 @@ function baseProjectionScore(stats: StatLine | undefined, scoring: Record<string
   }
   if (found) return Math.max(0, total)
   return Math.max(0, num(stats.pts_ppr ?? stats.pts_half_ppr ?? stats.pts_std))
+}
+
+function actualStatsScore(stats: StatLine | undefined, scoring: Record<string, number>): number {
+  if (!stats) return 0
+  let total = 0
+  let found = false
+  for (const [stat, weight] of Object.entries(scoring)) {
+    if (typeof stats[stat] === 'number' && Number.isFinite(stats[stat])) {
+      found = true
+      total += stats[stat] * weight
+    }
+  }
+  if (found) return total
+  return num(stats.pts_ppr ?? stats.pts_half_ppr ?? stats.pts_std)
 }
 
 interface MilestoneWeights {
@@ -776,17 +790,6 @@ function buildGlobalPlayerProfiles(
       .map((abbr) => normalizeNflTeam(abbr))
       .filter((abbr): abbr is string => Boolean(abbr)),
   )
-  const livePointsByPlayer = new Map<string, number>()
-  if (liveFeed) {
-    for (const m of liveFeed.matchups) {
-      for (const [pid, pts] of Object.entries(m.players_points ?? {})) {
-        if (typeof pts === 'number' && Number.isFinite(pts)) {
-          livePointsByPlayer.set(pid, pts)
-        }
-      }
-    }
-  }
-
   const byeMaskByNflTeam = new Map<string, number>()
   for (let w = firstSimWeek; w <= regularEnd; w += 1) {
     for (const abbr of data.weeks[w]?.byes ?? []) {
@@ -798,10 +801,25 @@ function buildGlobalPlayerProfiles(
   const allRosterPlayerIds = new Set<string>()
   for (const roster of data.rosters) {
     for (const id of roster.players ?? []) allRosterPlayerIds.add(id)
+    for (const id of roster.taxi ?? []) allRosterPlayerIds.add(id)
+    for (const id of roster.reserve ?? []) allRosterPlayerIds.add(id)
   }
+  const livePointsByPlayer = new Map<string, number>()
   if (liveFeed) {
     for (const m of liveFeed.matchups) {
       for (const id of m.players ?? []) allRosterPlayerIds.add(id)
+      for (const [pid, pts] of Object.entries(m.players_points ?? {})) {
+        if (typeof pts === 'number' && Number.isFinite(pts)) {
+          livePointsByPlayer.set(pid, pts)
+        }
+      }
+    }
+    if (liveFeed.stats) {
+      for (const id of allRosterPlayerIds) {
+        if (!livePointsByPlayer.has(id) && liveFeed.stats[id]) {
+          livePointsByPlayer.set(id, actualStatsScore(liveFeed.stats[id], scoring))
+        }
+      }
     }
   }
 
@@ -1020,6 +1038,7 @@ interface CompiledPlayerWeek {
   posMask: number
   nflTeamIndex: number
   state: GameStateCode
+  canSubStarter: boolean
   lockedPoints: number
   remBaseMu: number
   expectedBonus: number
@@ -1462,7 +1481,7 @@ function evaluateWeekWinOutcome(
 ): AnalyticalWeekOutcome {
   if (!hasLeagueMedianMatch || count < 2) {
     if (oppId !== null) {
-      const diffSd = Math.sqrt(Math.max(1, sd1 * sd1 + sd2 * sd2 - 2 * cov12))
+      const diffSd = Math.sqrt(Math.max(1e-6, sd1 * sd1 + sd2 * sd2 - 2 * cov12))
       const p1 = normalCdf((mu1 - mu2) / diffSd)
       return {
         dist: new Float64Array([1 - p1, p1]),
@@ -1487,9 +1506,9 @@ function evaluateWeekWinOutcome(
     })
   }
 
-  const sd1Sq = Math.max(1, sd1 * sd1)
+  const sd1Sq = Math.max(1e-6, sd1 * sd1)
   const condSd2_given1 = oppId !== null
-    ? Math.max(1, Math.sqrt(Math.max(1, sd2 * sd2 - (cov12 * cov12) / sd1Sq)))
+    ? Math.max(1e-3, Math.sqrt(Math.max(1e-6, sd2 * sd2 - (cov12 * cov12) / sd1Sq)))
     : 1
 
   let pH2hWin = 0
@@ -1504,7 +1523,7 @@ function evaluateWeekWinOutcome(
     const thirdPartyBeatProbs: number[] = []
     for (const tp of thirdPartyParams) {
       const condMuK = tp.muK + (tp.cov1K / sd1Sq) * (s1 - mu1)
-      const condSdK = Math.max(1, Math.sqrt(Math.max(1, tp.varK - (tp.cov1K * tp.cov1K) / sd1Sq)))
+      const condSdK = Math.max(1e-3, Math.sqrt(Math.max(1e-6, tp.varK - (tp.cov1K * tp.cov1K) / sd1Sq)))
       thirdPartyBeatProbs.push(normalCdf((s1 - condMuK) / condSdK))
     }
     const thirdPartyDist = convolvePoissonBinomial(thirdPartyBeatProbs)
@@ -1554,6 +1573,73 @@ function evaluateWeekWinOutcome(
   }
 }
 
+/**
+ * Exact conditional distribution of K = #{j != i : j in lottery AND M_j < mRealized}
+ * conditioned on M = #{j != i : j in lottery} = targetOtherLot via an O(N * L^2) 2D dynamic program.
+ */
+function conditionalLotteryLowerRankDist(
+  opponents: ReadonlyArray<{ pLot: number; pLower: number }>,
+  targetOtherLot: number,
+): Float64Array {
+  const L = Math.max(0, targetOtherLot)
+  const stride = L + 1
+  let dp = new Float64Array(stride * stride)
+  dp[0] = 1
+
+  let maxM = 0
+  for (const opp of opponents) {
+    const pIn = Math.min(1, Math.max(0, opp.pLot))
+    if (pIn <= 1e-12) continue
+    const pOut = 1 - pIn
+    const pInLower = pIn * Math.min(1, Math.max(0, opp.pLower))
+    const pInHigher = pIn - pInLower
+
+    const nextMaxM = Math.min(L, maxM + 1)
+    const next = new Float64Array(stride * stride)
+    for (let m = 0; m <= maxM; m += 1) {
+      const rowOff = m * stride
+      for (let k = 0; k <= m; k += 1) {
+        const val = dp[rowOff + k]
+        if (val === 0) continue
+        if (pOut > 0) {
+          next[rowOff + k] += val * pOut
+        }
+        if (m + 1 <= L) {
+          const nextRowOff = (m + 1) * stride
+          next[nextRowOff + k] += val * pInHigher
+          next[nextRowOff + k + 1] += val * pInLower
+        }
+      }
+    }
+    dp = next
+    maxM = nextMaxM
+  }
+
+  const slice = new Float64Array(stride)
+  const targetRowOff = L * stride
+  let rowMass = 0
+  for (let k = 0; k <= L; k += 1) {
+    slice[k] = dp[targetRowOff + k]
+    rowMass += slice[k]
+  }
+  if (rowMass > 1e-30) {
+    for (let k = 0; k <= L; k += 1) slice[k] /= rowMass
+    return slice
+  }
+
+  for (let mFallback = maxM; mFallback >= 0; mFallback -= 1) {
+    const off = mFallback * stride
+    let mass = 0
+    for (let k = 0; k <= mFallback; k += 1) mass += dp[off + k]
+    if (mass > 1e-30) {
+      for (let k = 0; k <= mFallback; k += 1) slice[k] = dp[off + k] / mass
+      return slice
+    }
+  }
+  slice[0] = 1
+  return slice
+}
+
 function computeAnalyticalProbabilities(
   data: LeagueData,
   compiledWeeks: Map<number, Map<number, CompiledRosterWeek>>,
@@ -1579,8 +1665,12 @@ function computeAnalyticalProbabilities(
   for (const r of data.rosters) {
     result.set(r.roster_id, new Array(count).fill(0))
     remainingAccByRoster.set(r.roster_id, new Map())
-    rosterCurrentPlayers.set(r.roster_id, new Set(r.players ?? []))
+    rosterCurrentPlayers.set(
+      r.roster_id,
+      new Set([...(r.players ?? []), ...(r.taxi ?? []), ...(r.reserve ?? [])]),
+    )
   }
+  const flexMasks = [...new Set(slots.map((s) => SLOT_MASK[s] ?? 0).filter((m) => popcount(m) > 1))]
   const emptyLeaders = new Map<number, PlayerRemainingLeader[]>(
     data.rosters.map((r) => [r.roster_id, []]),
   )
@@ -1687,7 +1777,9 @@ function computeAnalyticalProbabilities(
         }
         for (let slotIdx = 0; slotIdx < slots.length; slotIdx += 1) {
           const pIdx = rw.actualStarterSlotPlayers[slotIdx]
-          if (pIdx >= 0 && pMu[pIdx] > 0.05) continue
+          if (pIdx >= 0 && (players[pIdx].state === 1 || players[pIdx].state === 2 || pMu[pIdx] > 0.05)) {
+            continue
+          }
           const slotMask = SLOT_MASK[slots[slotIdx]] ?? 0
           const slotName = slots[slotIdx]
           let bestSub = -1
@@ -1695,6 +1787,7 @@ function computeAnalyticalProbabilities(
           for (let i = 0; i < n; i += 1) {
             if (
               !isStarter[i] &&
+              players[i].canSubStarter &&
               players[i].state === 3 &&
               pMu[i] > bestExp &&
               (slotMask ? (players[i].posMask & slotMask) !== 0 : playerFitsSlot(players[i].player, slotName))
@@ -1723,6 +1816,25 @@ function computeAnalyticalProbabilities(
         }
       }
 
+      let optIsStarter = isStarter
+      if (rw.hasActualStarters) {
+        optIsStarter = new Uint8Array(n)
+        if (rw.canUseBitmaskGreedy) {
+          const orderScratch = new Int32Array(n)
+          fastBitmaskSelectStarters(players, pMu, orderScratch, optIsStarter, slotInfo.groups)
+        } else {
+          const candidates = players.map((pw, idx) => ({
+            id: pw.id,
+            player: pw.player,
+            points: pMu[idx],
+          }))
+          const chosen = new Set(selectOptimalLineup(candidates, slots).starterIds)
+          for (let i = 0; i < n; i += 1) {
+            if (chosen.has(players[i].id)) optIsStarter[i] = 1
+          }
+        }
+      }
+
       const eff = rw.hasActualStarters ? 1 : (lineupEfficiencyByRoster.get(r.roster_id) ?? 1)
       const remAcc = remainingAccByRoster.get(r.roster_id)
       const currentSet = rosterCurrentPlayers.get(r.roster_id)
@@ -1731,21 +1843,21 @@ function computeAnalyticalProbabilities(
           const pw = players[i]
           if (!currentSet.has(pw.id)) continue
           const expPts = pMu[i]
-          if (expPts <= 0.05 && !isStarter[i]) continue
+          if (expPts <= 0.05 && !optIsStarter[i]) continue
           const prev = remAcc.get(pw.id)
           if (prev) {
             prev.total += expPts
-            if (isStarter[i]) {
+            if (optIsStarter[i]) {
               prev.starter += expPts
               prev.weeksStarted += 1
               if (week === firstSimWeek) prev.startingFirstWeek = true
             }
           } else {
             remAcc.set(pw.id, {
-              starter: isStarter[i] ? expPts : 0,
+              starter: optIsStarter[i] ? expPts : 0,
               total: expPts,
-              weeksStarted: isStarter[i] ? 1 : 0,
-              startingFirstWeek: week === firstSimWeek && Boolean(isStarter[i]),
+              weeksStarted: optIsStarter[i] ? 1 : 0,
+              startingFirstWeek: week === firstSimWeek && Boolean(optIsStarter[i]),
             })
           }
         }
@@ -1757,12 +1869,10 @@ function computeAnalyticalProbabilities(
       const teamRemSum = new Map<number, number>()
       const teamRemSqSum = new Map<number, number>()
       const teamRosSum = new Map<number, number>()
-      const starterIndices: number[] = []
 
       for (let i = 0; i < n; i += 1) {
         if (!isStarter[i]) continue
         const pw = players[i]
-        starterIndices.push(i)
         rawSMu += pMu[i]
         rawSVar += pVar[i]
         const tIdx = pw.nflTeamIndex
@@ -1789,7 +1899,6 @@ function computeAnalyticalProbabilities(
 
       let rawStarterStackVar = 0
       const scaledTeamCorrVar = teamCorrVar
-      // Add bilinear offensive stack covariance for unscaled Max PF first (teamRemSum already carries eff).
       const invEffSq = eff > 0 ? 1 / (eff * eff) : 1
       for (const [tIdx, sumRem] of teamRemSum.entries()) {
         const sqSum = teamRemSqSum.get(tIdx) ?? 0
@@ -1797,12 +1906,33 @@ function computeAnalyticalProbabilities(
       }
       const rawTotalStarterVar = rawSVar + rawStarterStackVar
 
-      // Compute position-aware analytical Max PF option surplus over starters using Clark's Gaussian max formula.
-      let mMu = rawSMu
-      let mVar = rawTotalStarterVar
+      // Compute optimal expected Max PF baseline from optIsStarter (immune to benching/tanking in live weeks),
+      // then add Clark's Gaussian max option surplus only for bench-starter pairs with remaining variance.
+      let mMu = 0
+      let mVar = 0
+      const optStarterIndices: number[] = []
+      const optTeamRemSum = new Map<number, number>()
+      const optTeamRemSqSum = new Map<number, number>()
+      for (let i = 0; i < n; i += 1) {
+        if (!optIsStarter[i]) continue
+        const pw = players[i]
+        optStarterIndices.push(i)
+        mMu += pMu[i]
+        mVar += pVar[i]
+        const tIdx = pw.nflTeamIndex
+        if (tIdx >= 0 && pRemMu[i] > 0) {
+          optTeamRemSum.set(tIdx, (optTeamRemSum.get(tIdx) ?? 0) + pRemMu[i])
+          optTeamRemSqSum.set(tIdx, (optTeamRemSqSum.get(tIdx) ?? 0) + pRemMu[i] * pRemMu[i])
+        }
+      }
+      for (const [tIdx, sumRem] of optTeamRemSum.entries()) {
+        const sqSum = optTeamRemSqSum.get(tIdx) ?? 0
+        mVar += scaledTeamCorrVar * Math.max(0, sumRem * sumRem - sqSum)
+      }
+
       const benchIndices: number[] = []
       for (let i = 0; i < n; i += 1) {
-        if (!isStarter[i] && pMu[i] > 0.5) benchIndices.push(i)
+        if (!optIsStarter[i] && pMu[i] > 0.5) benchIndices.push(i)
       }
       benchIndices.sort((a, b) => pMu[b] - pMu[a])
 
@@ -1811,23 +1941,27 @@ function computeAnalyticalProbabilities(
         const bMask = players[bIdx].posMask
         let minStarterIdx = -1
         let minStarterMu = Infinity
-        for (const sIdx of starterIndices) {
+        for (const sIdx of optStarterIndices) {
+          const sMask = players[sIdx].posMask
           const sharesEligibility =
-            (bMask & players[sIdx].posMask) !== 0 ||
-            ((bMask & (2 | 4 | 8)) !== 0 && (players[sIdx].posMask & (2 | 4 | 8)) !== 0)
+            (bMask & sMask) !== 0 ||
+            flexMasks.some((fm) => (bMask & fm) !== 0 && (sMask & fm) !== 0)
           if (sharesEligibility && pMu[sIdx] < minStarterMu) {
             minStarterMu = pMu[sIdx]
             minStarterIdx = sIdx
           }
         }
         if (minStarterIdx >= 0) {
-          const delta = pMu[bIdx] - minStarterMu
-          const sdDiff = Math.sqrt(Math.max(4, pVar[bIdx] + pVar[minStarterIdx]))
-          const z = delta / sdDiff
-          const optionGain = delta * normalCdf(z) + sdDiff * normalPdf(z)
-          const attenuation = 0.55 / (1 + 0.38 * bRank)
-          mMu += optionGain * attenuation
-          mVar += pVar[bIdx] * normalCdf(z) * attenuation * 0.45
+          const varPair = pVar[bIdx] + pVar[minStarterIdx]
+          if (varPair > 1e-6) {
+            const delta = pMu[bIdx] - minStarterMu
+            const sdDiff = Math.sqrt(varPair)
+            const z = delta / sdDiff
+            const optionGain = delta * normalCdf(z) + sdDiff * normalPdf(z)
+            const attenuation = 0.55 / (1 + 0.38 * bRank)
+            mMu += optionGain * attenuation
+            mVar += pVar[bIdx] * normalCdf(z) * attenuation * 0.45
+          }
         }
       }
 
@@ -1835,7 +1969,7 @@ function computeAnalyticalProbabilities(
       const sVar = rawTotalStarterVar * eff * eff
 
       weekStarterMu.set(r.roster_id, sMu)
-      weekStarterSd.set(r.roster_id, Math.sqrt(Math.max(1, sVar)))
+      weekStarterSd.set(r.roster_id, Math.sqrt(Math.max(1e-6, sVar)))
       weekRosSd.set(r.roster_id, rosterWeekRosSd)
       teamRemSumByRoster.set(r.roster_id, teamRemSum)
 
@@ -1862,7 +1996,6 @@ function computeAnalyticalProbabilities(
     }
   }
 
-  const fullWinDists = new Map<number, Float64Array>()
   const fullRemDists = new Map<number, Float64Array>()
   const winMeanByRoster = new Map<number, number>()
   const winSdByRoster = new Map<number, number>()
@@ -1974,39 +2107,32 @@ function computeAnalyticalProbabilities(
     remGivenLoseScaled.set(rId, accLoseMass)
     marginalOutcomesByRoster.set(rId, marginalOutcomes)
 
-    const bW = Math.round(baseWins.get(rId) ?? 0)
-    const fullDist = new Float64Array(bW + finalRemDist.length)
-    let meanW = bW
+    const bW = baseWins.get(rId) ?? 0
+    let meanRem = 0
+    for (let k = 0; k < finalRemDist.length; k += 1) {
+      meanRem += k * finalRemDist[k]
+    }
     let ex2 = 0
     for (let k = 0; k < finalRemDist.length; k += 1) {
-      const p = finalRemDist[k]
-      fullDist[bW + k] = p
-      meanW += k * p
-    }
-    for (let k = 0; k < finalRemDist.length; k += 1) {
-      const diff = (bW + k) - meanW
+      const diff = k - meanRem
       ex2 += finalRemDist[k] * diff * diff
     }
-    fullWinDists.set(rId, fullDist)
-    winMeanByRoster.set(rId, meanW)
-    winSdByRoster.set(rId, Math.sqrt(Math.max(0.25, ex2)))
+    winMeanByRoster.set(rId, bW + meanRem)
+    winSdByRoster.set(rId, Math.sqrt(Math.max(1e-6, ex2)))
   }
 
-  const normalizeRemToFull = (rId: number, scaledRem: Float64Array): Float64Array => {
-    const bW = Math.round(baseWins.get(rId) ?? 0)
-    const out = new Float64Array(bW + scaledRem.length)
+  const normalizeRemDist = (rId: number, scaledRem: Float64Array): Float64Array => {
+    const out = new Float64Array(scaledRem.length)
     let total = 0
     for (let k = 0; k < scaledRem.length; k += 1) total += scaledRem[k]
-    if (total <= 1e-12) return fullWinDists.get(rId)!
-    for (let k = 0; k < scaledRem.length; k += 1) out[bW + k] = scaledRem[k] / total
+    if (total <= 1e-12) return fullRemDists.get(rId)!
+    for (let k = 0; k < scaledRem.length; k += 1) out[k] = scaledRem[k] / total
     return out
   }
 
-  const getCoupledOppWinDist = (rId: number, w: number, oId: number): Float64Array => {
+  const getCoupledOppRemDist = (rId: number, wRem: number, oId: number): Float64Array => {
     const shared = sharedWeekIndicesByPair.get(rId)?.get(oId)
-    if (!shared || shared.length === 0) return fullWinDists.get(oId)!
-    const bWi = Math.round(baseWins.get(rId) ?? 0)
-    const wRem = w - bWi
+    if (!shared || shared.length === 0) return fullRemDists.get(oId)!
     const winMassI = remGivenWinScaled.get(rId)!
     const loseMassI = remGivenLoseScaled.get(rId)!
 
@@ -2015,12 +2141,12 @@ function computeAnalyticalProbabilities(
       const wMass = wRem >= 0 && wRem < winMassI[tIdx].length ? winMassI[tIdx][wRem] : 0
       const lMass = wRem >= 0 && wRem < loseMassI[tIdx].length ? loseMassI[tIdx][wRem] : 0
       const tot = wMass + lMass
-      if (tot <= 1e-12) return fullWinDists.get(oId)!
+      if (tot <= 1e-12) return fullRemDists.get(oId)!
       const pIWin = wMass / tot
       const pILose = lMass / tot
       // If i won week tIdx H2H, oId lost week tIdx H2H (and vice versa).
-      const oppIfLostH2h = normalizeRemToFull(oId, remGivenLoseScaled.get(oId)![tIdx])
-      const oppIfWonH2h = normalizeRemToFull(oId, remGivenWinScaled.get(oId)![tIdx])
+      const oppIfLostH2h = normalizeRemDist(oId, remGivenLoseScaled.get(oId)![tIdx])
+      const oppIfWonH2h = normalizeRemDist(oId, remGivenWinScaled.get(oId)![tIdx])
       const len = Math.max(oppIfLostH2h.length, oppIfWonH2h.length)
       const coupled = new Float64Array(len)
       for (let k = 0; k < oppIfLostH2h.length; k += 1) coupled[k] += pIWin * oppIfLostH2h[k]
@@ -2043,7 +2169,6 @@ function computeAnalyticalProbabilities(
     const baseExcl = convolveDiscreteDistributions(otherDists)
     const oD1 = [oppOuts[t1].dWin, oppOuts[t1].dLose]
     const oD2 = [oppOuts[t2].dWin, oppOuts[t2].dLose]
-    const bWj = Math.round(baseWins.get(oId) ?? 0)
     const remCoupled = new Float64Array(baseExcl.length + 4)
     const weights = [
       [p1, 1],       // i won t1 -> oId lost t1 (dLose)
@@ -2061,9 +2186,7 @@ function computeAnalyticalProbabilities(
         for (let k = 0; k < conv.length; k += 1) remCoupled[k] += wgt * conv[k]
       }
     }
-    const fullCoupled = new Float64Array(bWj + remCoupled.length)
-    for (let k = 0; k < remCoupled.length; k += 1) fullCoupled[bWj + k] = remCoupled[k]
-    return fullCoupled
+    return remCoupled
   }
 
   const playoffCount = count - nonPlayoffCount
@@ -2072,34 +2195,44 @@ function computeAnalyticalProbabilities(
   const lotteryProbByRoster = new Map<number, number>()
   const lotteryMeanZByRoster = new Map<number, number>()
 
-  // Conditional Gauss-Hermite quadrature over Team i's (Wins = w, Points = s_q) with coupled H2H opponent win distributions.
+  // Conditional Gauss-Hermite quadrature over Team i's (Wins = bW_i + wRem, Points = s_q) with exact half-win ties and coupled H2H opponent win distributions.
   for (const rId of rosterIds) {
-    const distI = fullWinDists.get(rId)!
+    const remDistI = fullRemDists.get(rId)!
+    const bW_i = baseWins.get(rId) ?? 0
     const muW_i = winMeanByRoster.get(rId) ?? 0
     const sdW_i = winSdByRoster.get(rId) ?? 1
     const muS_i = totalStarterMu.get(rId) ?? 0
-    const sdS_i = Math.sqrt(Math.max(1, totalStarterVar.get(rId) ?? 100))
+    const sdS_i = Math.sqrt(Math.max(1e-6, totalStarterVar.get(rId) ?? 0))
 
     const picks = new Array(count).fill(0)
     let lotProbSum = 0
     let lotWeightedZ = 0
 
-    for (let w = 0; w < distI.length; w += 1) {
-      const pW = distI[w]
+    for (let wRem = 0; wRem < remDistI.length; wRem += 1) {
+      const pW = remDistI[wRem]
       if (pW <= 1e-7) continue
-      const zW = (w - muW_i) / sdW_i
+      const totalW_i = bW_i + wRem
+      const zW = sdW_i > 1e-3 ? (totalW_i - muW_i) / sdW_i : 0
       const condMuS_i = muS_i + rhoWinScore * sdS_i * zW
-      const condSdS_i = Math.max(1, sdS_i * condScoreFactor)
+      const condSdS_i = Math.max(1e-3, sdS_i * condScoreFactor)
 
       const oppWinSplit: Array<{ oId: number; pStrictlyMoreWins: number; pSameWins: number }> = []
       for (const oId of rosterIds) {
         if (oId === rId) continue
-        const distJ = getCoupledOppWinDist(rId, w, oId)
+        const bW_j = baseWins.get(oId) ?? 0
+        const remDistJ = getCoupledOppRemDist(rId, wRem, oId)
         let pStrictlyMoreWins = 0
-        for (let wJ = w + 1; wJ < distJ.length; wJ += 1) {
-          pStrictlyMoreWins += distJ[wJ]
+        let pSameWins = 0
+        for (let wRemJ = 0; wRemJ < remDistJ.length; wRemJ += 1) {
+          const pJ = remDistJ[wRemJ]
+          if (pJ <= 0) continue
+          const totalW_j = bW_j + wRemJ
+          if (totalW_j > totalW_i + 1e-9) {
+            pStrictlyMoreWins += pJ
+          } else if (Math.abs(totalW_j - totalW_i) <= 1e-9) {
+            pSameWins += pJ
+          }
         }
-        const pSameWins = w < distJ.length ? distJ[w] : 0
         oppWinSplit.push({ oId, pStrictlyMoreWins, pSameWins })
       }
 
@@ -2113,12 +2246,14 @@ function computeAnalyticalProbabilities(
         for (const opp of oppWinSplit) {
           let pTiebreakBeat = 0
           if (opp.pSameWins > 1e-8) {
-            const zW_j = (w - (winMeanByRoster.get(opp.oId) ?? 0)) / (winSdByRoster.get(opp.oId) ?? 1)
+            const oppSdW = winSdByRoster.get(opp.oId) ?? 1
+            const zW_j = oppSdW > 1e-3 ? (totalW_i - (winMeanByRoster.get(opp.oId) ?? 0)) / oppSdW : 0
             const muS_j = totalStarterMu.get(opp.oId) ?? 0
-            const sdS_j = Math.sqrt(Math.max(1, totalStarterVar.get(opp.oId) ?? 100))
+            const sdS_j = Math.sqrt(Math.max(1e-6, totalStarterVar.get(opp.oId) ?? 0))
             const condMuS_j = muS_j + rhoWinScore * sdS_j * zW_j
-            const condSdS_j = Math.max(1, sdS_j * condScoreFactor)
-            pTiebreakBeat = 1 - normalCdf((sRealized - condMuS_j) / condSdS_j)
+            const condSdS_j = Math.max(1e-3, sdS_j * condScoreFactor)
+            const diffTieSd = Math.max(1e-3, condSdS_j)
+            pTiebreakBeat = 1 - normalCdf((sRealized - condMuS_j) / diffTieSd)
           }
           oppBeatsProbs.push(Math.min(1, Math.max(0, opp.pStrictlyMoreWins + opp.pSameWins * pTiebreakBeat)))
         }
@@ -2145,7 +2280,7 @@ function computeAnalyticalProbabilities(
     result.set(rId, picks)
   }
 
-  // Conditional Max PF order statistics among the nonPlayoffCount eliminated lottery teams.
+  // Conditional Max PF order statistics among the exact nonPlayoffCount eliminated lottery teams.
   if (nonPlayoffCount > 0) {
     const condLotMu = new Map<number, number>()
     const condLotSd = new Map<number, number>()
@@ -2153,45 +2288,35 @@ function computeAnalyticalProbabilities(
 
     for (const rId of rosterIds) {
       const muM = totalMaxPfMu.get(rId) ?? 0
-      const sdM = Math.sqrt(Math.max(1, totalMaxPfVar.get(rId) ?? 100))
-      const meanZ = lotteryMeanZByRoster.get(rId) ?? -0.5
+      const sdM = Math.sqrt(Math.max(1e-6, totalMaxPfVar.get(rId) ?? 0))
+      const meanZ = sdM > 1e-2 ? (lotteryMeanZByRoster.get(rId) ?? -0.5) : 0
       condLotMu.set(rId, muM + rhoWinMaxPf * sdM * meanZ)
-      condLotSd.set(rId, Math.max(1, sdM * Math.sqrt(1 - rhoWinMaxPf * rhoWinMaxPf)))
+      condLotSd.set(rId, Math.max(1e-3, sdM * Math.sqrt(1 - rhoWinMaxPf * rhoWinMaxPf)))
     }
 
+    const targetOtherLot = Math.max(0, nonPlayoffCount - 1)
     for (const rId of rosterIds) {
       const pLot_i = lotteryProbByRoster.get(rId) ?? 0
       if (pLot_i <= 1e-8) continue
       const picks = result.get(rId)!
       const muM_i = condLotMu.get(rId)!
       const sdM_i = condLotSd.get(rId)!
-
-      let otherLotSum = 0
-      for (const oId of rosterIds) {
-        if (oId !== rId) {
-          otherLotSum += lotteryProbByRoster.get(oId) ?? 0
-        }
-      }
-      const targetOtherLot = Math.max(0, nonPlayoffCount - 1)
       const lotDistribution = new Float64Array(nonPlayoffCount)
 
       for (let q = 0; q < GAUSS_HERMITE_Z.length; q += 1) {
         const wQ = GAUSS_HERMITE_W[q]
         const mRealized = muM_i + GAUSS_HERMITE_Z[q] * sdM_i
 
-        const oppLowerMaxPfProbs: number[] = []
+        const lotOpponents: Array<{ pLot: number; pLower: number }> = []
         for (const oId of rosterIds) {
           if (oId === rId) continue
           const pLot_j = lotteryProbByRoster.get(oId) ?? 0
-          const condInLot_j = otherLotSum > 1e-6
-            ? Math.min(1, pLot_j * (targetOtherLot / otherLotSum))
-            : 0
-          if (condInLot_j <= 1e-6) continue
+          if (pLot_j <= 1e-9) continue
           const pLower = normalCdf((mRealized - condLotMu.get(oId)!) / condLotSd.get(oId)!)
-          oppLowerMaxPfProbs.push(condInLot_j * pLower)
+          lotOpponents.push({ pLot: pLot_j, pLower })
         }
 
-        const lowerDist = convolvePoissonBinomial(oppLowerMaxPfProbs)
+        const lowerDist = conditionalLotteryLowerRankDist(lotOpponents, targetOtherLot)
         for (let k = 0; k < lowerDist.length; k += 1) {
           const slotIdx = Math.min(nonPlayoffCount - 1, k)
           lotDistribution[slotIdx] += wQ * lowerDist[k]
@@ -2287,7 +2412,11 @@ function assignBijectiveDraftPicks<T extends { probabilities: number[]; maxPf: n
 function buildSeasonContributors(data: LeagueData, roster: SleeperRoster): PlayerSeasonLeader[] {
   const byPlayer = data.historicalRosterContributions?.[roster.roster_id]
   if (!byPlayer) return []
-  const currentRosterSet = new Set(roster.players ?? [])
+  const currentRosterSet = new Set([
+    ...(roster.players ?? []),
+    ...(roster.taxi ?? []),
+    ...(roster.reserve ?? []),
+  ])
   return Object.values(byPlayer)
     .filter((entry) => entry.maxPfPoints > 0.05 || entry.totalPoints > 0.05 || entry.weeksStarted > 0)
     .map((entry) => {
@@ -2320,23 +2449,30 @@ function computeLiveUnscoredMaxPf(
   firstSimWeek: number,
   regularEnd: number,
   slots: readonly string[],
+  scoring: Record<string, number>,
 ): Map<number, number> {
   const liveAddedByRoster = new Map<number, number>()
   const maxLiveWeek = Math.min(regularEnd, data.currentWeek)
   for (let week = firstSimWeek; week <= maxLiveWeek; week += 1) {
     const feed = data.weeks[week]
-    if (!feed?.matchups?.length) continue
-    for (const matchup of feed.matchups) {
-      const pointsMap = matchup.players_points ?? {}
+    if (!feed) continue
+    const matchupsByRoster = new Map(feed.matchups.map((m) => [m.roster_id, m]))
+    for (const roster of data.rosters) {
+      const matchup = matchupsByRoster.get(roster.roster_id)
+      const pointsMap = matchup?.players_points ?? {}
       const candidateIds = new Set<string>([
-        ...(matchup.players ?? []),
+        ...(matchup?.players ?? []),
         ...Object.keys(pointsMap),
+        ...(week === data.currentWeek ? (roster.taxi ?? []) : []),
+        ...(week === data.currentWeek ? (roster.reserve ?? []) : []),
       ])
       const candidates = [...candidateIds]
         .filter((id) => id && id !== '0')
         .map((id) => {
           const rawPts = pointsMap[id]
-          const pts = typeof rawPts === 'number' && Number.isFinite(rawPts) ? rawPts : 0
+          const pts = typeof rawPts === 'number' && Number.isFinite(rawPts)
+            ? rawPts
+            : actualStatsScore(feed.stats?.[id], scoring)
           return {
             id,
             player: data.players[id],
@@ -2346,8 +2482,8 @@ function computeLiveUnscoredMaxPf(
       const weekOptimal = selectOptimalLineup(candidates, slots).total
       if (weekOptimal > 0) {
         liveAddedByRoster.set(
-          matchup.roster_id,
-          (liveAddedByRoster.get(matchup.roster_id) ?? 0) + weekOptimal,
+          roster.roster_id,
+          (liveAddedByRoster.get(roster.roster_id) ?? 0) + weekOptimal,
         )
       }
     }
@@ -2498,8 +2634,18 @@ export function projectDraftOrder(data: LeagueData): ProjectedPick[] {
         : undefined
       const rawStarters = liveMatchup?.starters ?? []
       const actualStarterSet = new Set(rawStarters.filter((id) => id && id !== '0'))
-      const playerIds = isLiveCurrentWeek && liveMatchup?.players?.length
-        ? liveMatchup.players
+      const activeMatchupSet = isLiveCurrentWeek && liveMatchup?.players?.length
+        ? new Set([
+          ...liveMatchup.players,
+          ...Object.keys(liveMatchup.players_points ?? {}),
+        ])
+        : null
+      const playerIds = activeMatchupSet
+        ? [...new Set([
+          ...activeMatchupSet,
+          ...(roster.taxi ?? []),
+          ...(roster.reserve ?? []),
+        ])].filter((id) => id && id !== '0')
         : (roster.players ?? [])
 
       let hasEffectiveMultiPos = false
@@ -2512,6 +2658,19 @@ export function projectDraftOrder(data: LeagueData): ProjectedPick[] {
         const nflTeam = normalizeNflTeam(player?.team)
         const onBye = Boolean(nflTeam && byeSet.has(nflTeam))
         const rawState = nflTeam ? feed?.gameStates[nflTeam] : undefined
+        const rawLivePts = isLiveCurrentWeek ? liveMatchup?.players_points?.[id] : undefined
+        const playerStatLine = isLiveCurrentWeek ? feed?.stats?.[id] : undefined
+        const hasRecordedLiveActivity =
+          (typeof rawLivePts === 'number' && Number.isFinite(rawLivePts) && rawLivePts !== 0) ||
+          Boolean(
+            playerStatLine &&
+            (num(playerStatLine.gp) > 0 ||
+              num(playerStatLine.gms_active) > 0 ||
+              num(playerStatLine.off_snp) > 0 ||
+              num(playerStatLine.def_snp) > 0 ||
+              num(playerStatLine.st_snp) > 0),
+          )
+        const effectiveRawState = rawState ?? (isLiveCurrentWeek && hasRecordedLiveActivity ? 'post' : undefined)
         const projStats = feed?.projections[id]
         const baseMu = baseProjectionScore(projStats, scoring)
         const expBonus = hasMilestoneBonuses ? expectedMilestoneBonus(projStats, scoring) : 0
@@ -2532,15 +2691,19 @@ export function projectDraftOrder(data: LeagueData): ProjectedPick[] {
           remBaseMu = 0
           expectedBonus = 0
           remFraction = 0
-        } else if (isLiveCurrentWeek && rawState === 'post') {
+        } else if (isLiveCurrentWeek && effectiveRawState === 'post') {
           state = 1
-          lockedPoints = num(liveMatchup?.players_points?.[id])
+          lockedPoints = typeof rawLivePts === 'number' && Number.isFinite(rawLivePts)
+            ? rawLivePts
+            : actualStatsScore(playerStatLine, scoring)
           remBaseMu = 0
           expectedBonus = 0
           remFraction = 0
-        } else if (isLiveCurrentWeek && rawState === 'in') {
+        } else if (isLiveCurrentWeek && effectiveRawState === 'in') {
           state = 2
-          lockedPoints = num(liveMatchup?.players_points?.[id])
+          lockedPoints = typeof rawLivePts === 'number' && Number.isFinite(rawLivePts)
+            ? rawLivePts
+            : actualStatsScore(playerStatLine, scoring)
           const progress = nflTeam ? (feed?.gameProgress[nflTeam] ?? 0.5) : 0.5
           remFraction = Math.max(0.02, 1 - progress)
           const activeInGame = lockedPoints > 0 || (injuryTier !== 'out' && injuryTier !== 'ir')
@@ -2591,6 +2754,7 @@ export function projectDraftOrder(data: LeagueData): ProjectedPick[] {
         const tier = remBaseMu * stdScale >= 10 ? 'high' : 'low'
         const bootstrapPool = bootstrapPools.byKey[`${primaryPos}:${tier}`] ?? bootstrapPools.fallback
         idToIndex.set(id, compiledPlayers.length)
+        const canSubStarter = !activeMatchupSet || activeMatchupSet.has(id) || isActualStarter
         compiledPlayers.push({
           id,
           globalPlayerIndex,
@@ -2598,6 +2762,7 @@ export function projectDraftOrder(data: LeagueData): ProjectedPick[] {
           posMask: effectiveMask,
           nflTeamIndex: getNflTeamId(nflTeam),
           state,
+          canSubStarter,
           lockedPoints,
           remBaseMu,
           expectedBonus,
@@ -2872,6 +3037,7 @@ export function projectDraftOrder(data: LeagueData): ProjectedPick[] {
         for (let i = 0; i < n; i += 1) {
           if (
             !scratchUsed[i] &&
+            players[i].canSubStarter &&
             players[i].state === 3 &&
             scratchAvailable[i] &&
             scratchExpected[i] > bestExp &&
@@ -3091,7 +3257,13 @@ export function projectDraftOrder(data: LeagueData): ProjectedPick[] {
     hasLeagueMedianMatch,
   )
 
-  const liveUnscoredMaxPfByRoster = computeLiveUnscoredMaxPf(data, firstSimWeek, regularEnd, slots)
+  const liveUnscoredMaxPfByRoster = computeLiveUnscoredMaxPf(
+    data,
+    firstSimWeek,
+    regularEnd,
+    slots,
+    scoring,
+  )
 
   const enginePriorWeights = [
     ...MODELS.map((model) => model.priorWeight),
