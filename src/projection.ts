@@ -33,6 +33,8 @@ export interface PlayerRemainingLeader {
   projectedStarterPoints: number
   projectedTotalPoints: number
   projectedWeeksStarted: number
+  hasInProgressStart: boolean
+  hasCurrentWeekRem: boolean
   injuryStatus: string | null
   isStartingNextWeek: boolean
 }
@@ -1659,7 +1661,17 @@ function computeAnalyticalProbabilities(
   const result = new Map<number, number[]>()
   const remainingAccByRoster = new Map<
     number,
-    Map<string, { starter: number; total: number; weeksStarted: number; startingFirstWeek: boolean }>
+    Map<
+      string,
+      {
+        starter: number
+        total: number
+        weeksStarted: number
+        hasInProgressStart: boolean
+        hasCurrentWeekRem: boolean
+        startingFirstWeek: boolean
+      }
+    >
   >()
   const rosterCurrentPlayers = new Map<number, Set<string>>()
   for (const r of data.rosters) {
@@ -1842,21 +1854,29 @@ function computeAnalyticalProbabilities(
         for (let i = 0; i < n; i += 1) {
           const pw = players[i]
           if (!currentSet.has(pw.id)) continue
-          const expPts = pMu[i]
-          if (expPts <= 0.05 && !optIsStarter[i]) continue
+          // Strictly accumulate unplayed / remaining points (pRemMu is 0 for completed 'post' games and byes).
+          const remExpPts = pRemMu[i]
+          if (remExpPts <= 0.05) continue
+          const isFutureFullStart = Boolean(optIsStarter[i]) && pw.state === 3
+          const isInProgressStart = Boolean(optIsStarter[i]) && pw.state === 2
+          const inCurrentLiveWeek = week === data.currentWeek && week > data.lastScoredWeek
           const prev = remAcc.get(pw.id)
           if (prev) {
-            prev.total += expPts
+            prev.total += remExpPts
+            if (inCurrentLiveWeek) prev.hasCurrentWeekRem = true
             if (optIsStarter[i]) {
-              prev.starter += expPts
-              prev.weeksStarted += 1
+              prev.starter += remExpPts
+              if (isFutureFullStart) prev.weeksStarted += 1
+              if (isInProgressStart) prev.hasInProgressStart = true
               if (week === firstSimWeek) prev.startingFirstWeek = true
             }
           } else {
             remAcc.set(pw.id, {
-              starter: optIsStarter[i] ? expPts : 0,
-              total: expPts,
-              weeksStarted: optIsStarter[i] ? 1 : 0,
+              starter: optIsStarter[i] ? remExpPts : 0,
+              total: remExpPts,
+              weeksStarted: isFutureFullStart ? 1 : 0,
+              hasInProgressStart: isInProgressStart,
+              hasCurrentWeekRem: inCurrentLiveWeek,
               startingFirstWeek: week === firstSimWeek && Boolean(optIsStarter[i]),
             })
           }
@@ -2365,6 +2385,8 @@ function computeAnalyticalProbabilities(
           projectedStarterPoints: v.starter,
           projectedTotalPoints: v.total,
           projectedWeeksStarted: v.weeksStarted,
+          hasInProgressStart: v.hasInProgressStart,
+          hasCurrentWeekRem: v.hasCurrentWeekRem,
           injuryStatus: player?.injury_status ?? null,
           isStartingNextWeek: v.startingFirstWeek,
         }
@@ -2409,15 +2431,125 @@ function assignBijectiveDraftPicks<T extends { probabilities: number[]; maxPf: n
   }))
 }
 
-function buildSeasonContributors(data: LeagueData, roster: SleeperRoster): PlayerSeasonLeader[] {
+function buildSeasonContributors(
+  data: LeagueData,
+  roster: SleeperRoster,
+  firstSimWeek: number,
+  regularEnd: number,
+  slots: readonly string[],
+  scoring: Record<string, number>,
+): PlayerSeasonLeader[] {
+  const merged = new Map<
+    string,
+    {
+      playerId: string
+      starterPoints: number
+      maxPfPoints: number
+      totalPoints: number
+      weeksStarted: number
+      weeksOptimal: number
+      weeksRostered: number
+    }
+  >()
   const byPlayer = data.historicalRosterContributions?.[roster.roster_id]
-  if (!byPlayer) return []
+  if (byPlayer) {
+    for (const entry of Object.values(byPlayer)) {
+      merged.set(entry.playerId, { ...entry })
+    }
+  }
+
+  // Merge actual points already scored during any active unscored regular-season week so Season Contributed
+  // stays aligned with Current Max PF while Projected Remaining strictly shows unplayed games.
+  const maxLiveWeek = Math.min(regularEnd, data.currentWeek)
+  for (let week = firstSimWeek; week <= maxLiveWeek; week += 1) {
+    const feed = data.weeks[week]
+    if (!feed) continue
+    const matchup = feed.matchups.find((m) => m.roster_id === roster.roster_id)
+    const pointsMap = matchup?.players_points ?? {}
+    const starterSet = new Set((matchup?.starters ?? []).filter((id) => id && id !== '0'))
+    const byeSet = new Set(
+      (feed.byes ?? [])
+        .map((abbr) => normalizeNflTeam(abbr))
+        .filter((abbr): abbr is string => Boolean(abbr)),
+    )
+    const candidateIds = new Set<string>([
+      ...(matchup?.players ?? []),
+      ...Object.keys(pointsMap),
+      ...(week === data.currentWeek ? (roster.taxi ?? []) : []),
+      ...(week === data.currentWeek ? (roster.reserve ?? []) : []),
+    ])
+
+    const scoredByPlayer = new Map<string, { pts: number; gameStarted: boolean }>()
+    const candidates = [...candidateIds]
+      .filter((id) => id && id !== '0')
+      .map((id) => {
+        const player = data.players[id]
+        const nflTeam = normalizeNflTeam(player?.team)
+        const onBye = Boolean(nflTeam && byeSet.has(nflTeam))
+        const rawPts = pointsMap[id]
+        const statLine = feed.stats?.[id]
+        const pts = typeof rawPts === 'number' && Number.isFinite(rawPts)
+          ? rawPts
+          : actualStatsScore(statLine, scoring)
+        const rawState = nflTeam ? feed.gameStates[nflTeam] : undefined
+        const hasActivity =
+          (typeof rawPts === 'number' && Number.isFinite(rawPts) && rawPts !== 0) ||
+          Boolean(
+            statLine &&
+            (num(statLine.gp) > 0 ||
+              num(statLine.gms_active) > 0 ||
+              num(statLine.off_snp) > 0 ||
+              num(statLine.def_snp) > 0 ||
+              num(statLine.st_snp) > 0),
+          )
+        const effectiveState = onBye ? 'bye' : (rawState ?? (hasActivity ? 'post' : 'pre'))
+        const gameStarted = effectiveState === 'post' || effectiveState === 'in'
+        scoredByPlayer.set(id, { pts, gameStarted })
+        return {
+          id,
+          player,
+          points: gameStarted ? pts : 0,
+        }
+      })
+
+    const optimal = selectOptimalLineup(candidates, slots)
+    const optimalSet = new Set(optimal.starterIds)
+
+    for (const [playerId, info] of scoredByPlayer.entries()) {
+      if (!info.gameStarted) continue
+      const prev = merged.get(playerId)
+      if (prev) {
+        prev.totalPoints += info.pts
+        prev.weeksRostered += 1
+        if (starterSet.has(playerId)) {
+          prev.starterPoints += info.pts
+          prev.weeksStarted += 1
+        }
+        if (optimalSet.has(playerId)) {
+          prev.maxPfPoints += info.pts
+          prev.weeksOptimal += 1
+        }
+      } else {
+        merged.set(playerId, {
+          playerId,
+          starterPoints: starterSet.has(playerId) ? info.pts : 0,
+          maxPfPoints: optimalSet.has(playerId) ? info.pts : 0,
+          totalPoints: info.pts,
+          weeksStarted: starterSet.has(playerId) ? 1 : 0,
+          weeksOptimal: optimalSet.has(playerId) ? 1 : 0,
+          weeksRostered: 1,
+        })
+      }
+    }
+  }
+
+  if (merged.size === 0) return []
   const currentRosterSet = new Set([
     ...(roster.players ?? []),
     ...(roster.taxi ?? []),
     ...(roster.reserve ?? []),
   ])
-  return Object.values(byPlayer)
+  return [...merged.values()]
     .filter((entry) => entry.maxPfPoints > 0.05 || entry.totalPoints > 0.05 || entry.weeksStarted > 0)
     .map((entry) => {
       const player = data.players[entry.playerId]
@@ -2583,7 +2715,7 @@ export function projectDraftOrder(data: LeagueData): ProjectedPick[] {
           pickHolderId,
           probabilities,
           probabilityRanges,
-          topSeasonContributors: buildSeasonContributors(data, roster),
+          topSeasonContributors: buildSeasonContributors(data, roster, firstSimWeek, regularEnd, slots, scoring),
           topRemainingProjectors: [],
           modelNames: allEngineLabels,
           simulationCount: TOTAL_SIMULATIONS,
@@ -3308,7 +3440,7 @@ export function projectDraftOrder(data: LeagueData): ProjectedPick[] {
       pickHolderId,
       probabilities,
       probabilityRanges,
-      topSeasonContributors: buildSeasonContributors(data, team.roster),
+      topSeasonContributors: buildSeasonContributors(data, team.roster, firstSimWeek, regularEnd, slots, scoring),
       topRemainingProjectors: remainingLeadersByRoster.get(team.roster.roster_id) ?? [],
       modelNames: allEngineLabels,
       simulationCount: TOTAL_SIMULATIONS,

@@ -238,6 +238,14 @@ function App() {
   const currentWeek = data?.currentWeek ?? 0
   const hasMedianMatch = Number(data?.league.settings.league_average_match) === 1
   const regularSeasonEnd = data ? Math.min(18, Math.max(1, (Number(data.league.settings.playoff_week_start) || 15) - 1)) : 14
+  const hasUnfinishedCurrentWeekGames = useMemo(() => {
+    if (!data || currentWeek <= data.lastScoredWeek || currentWeek > regularSeasonEnd) return false
+    const feed = data.weeks[currentWeek]
+    if (!feed) return true
+    const stateValues = Object.values(feed.gameStates)
+    if (stateValues.length === 0) return true
+    return stateValues.some((st) => st === 'pre' || st === 'in')
+  }, [data, currentWeek, regularSeasonEnd])
   const isRegularSeasonComplete = Boolean(data && data.lastScoredWeek >= regularSeasonEnd)
   const remainingWeeks = data ? Math.max(0, regularSeasonEnd - data.lastScoredWeek) : 0
   const remainingGames = remainingWeeks * (hasMedianMatch ? 2 : 1)
@@ -421,7 +429,7 @@ function App() {
             >
               {formatNumber(team.currentMaxPf)}
             </td>
-          </tr>{isExpanded && <tr className="team-detail-row"><td colSpan={8}><TeamBreakdownPanel team={team} lastScoredWeek={data?.lastScoredWeek ?? 0} regularSeasonEnd={regularSeasonEnd} /></td></tr>}</Fragment> })}
+          </tr>{isExpanded && <tr className="team-detail-row"><td colSpan={8}><TeamBreakdownPanel team={team} lastScoredWeek={data?.lastScoredWeek ?? 0} currentWeek={currentWeek} regularSeasonEnd={regularSeasonEnd} hasUnfinishedCurrentWeekGames={hasUnfinishedCurrentWeekGames} /></td></tr>}</Fragment> })}
           {!data && <tr><td colSpan={8} className="empty-cell">{busy ? <><RefreshCw size={16} className="spin" /> Loading live league data…</> : <div className="empty-league-prompt"><p>Enter your Sleeper League ID or @username above to generate live draft pick projections.</p></div>}</td></tr>}{data && visiblePicks.length === 0 && <tr><td colSpan={8} className="empty-cell">No teams match “{search}”.</td></tr>}
         </tbody></table></div>}
 

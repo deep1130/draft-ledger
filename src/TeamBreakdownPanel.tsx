@@ -4,15 +4,51 @@ import './TeamBreakdownPanel.css'
 interface TeamBreakdownPanelProps {
   team: ProjectedPick
   lastScoredWeek: number
+  currentWeek: number
   regularSeasonEnd: number
+  hasUnfinishedCurrentWeekGames: boolean
 }
 
 const formatPts = (value: number) => value.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 })
+const formatWeekSpan = (start: number, end: number) => (start === end ? `WK ${start}` : `WKS ${start}–${end}`)
 
-export function TeamBreakdownPanel({ team, lastScoredWeek, regularSeasonEnd }: TeamBreakdownPanelProps) {
+export function TeamBreakdownPanel({
+  team,
+  lastScoredWeek,
+  currentWeek,
+  regularSeasonEnd,
+  hasUnfinishedCurrentWeekGames,
+}: TeamBreakdownPanelProps) {
   const firstSimWeek = Math.max(1, lastScoredWeek + 1)
-  const seasonWindowLabel = lastScoredWeek > 0 ? `WKS 1–${Math.min(lastScoredWeek, regularSeasonEnd)}` : 'PRE-SEASON'
-  const remainingWindowLabel = firstSimWeek <= regularSeasonEnd ? `WKS ${firstSimWeek}–${regularSeasonEnd}` : 'SEASON LOCKED'
+  const scoredEnd = Math.min(lastScoredWeek, regularSeasonEnd)
+  const liveActiveWeek =
+    currentWeek > lastScoredWeek && currentWeek <= regularSeasonEnd && team.liveWeekMaxPf > 0
+      ? currentWeek
+      : 0
+
+  const seasonWindowLabel = liveActiveWeek > 0
+    ? (hasUnfinishedCurrentWeekGames
+      ? (liveActiveWeek === 1 ? 'WK 1 LIVE' : `WKS 1–${liveActiveWeek} LIVE`)
+      : formatWeekSpan(1, liveActiveWeek))
+    : (scoredEnd > 0 ? formatWeekSpan(1, scoredEnd) : 'PRE-SEASON')
+
+  const teamHasCurrentWeekRem =
+    hasUnfinishedCurrentWeekGames && team.topRemainingProjectors.some((p) => p.hasCurrentWeekRem)
+
+  const remainingWindowLabel = firstSimWeek > regularSeasonEnd
+    ? 'SEASON LOCKED'
+    : liveActiveWeek > 0
+      ? (teamHasCurrentWeekRem
+        ? (liveActiveWeek < regularSeasonEnd
+          ? `WK ${liveActiveWeek} REM + ${formatWeekSpan(liveActiveWeek + 1, regularSeasonEnd)}`
+          : `WK ${liveActiveWeek} REM`)
+        : (liveActiveWeek < regularSeasonEnd
+          ? formatWeekSpan(liveActiveWeek + 1, regularSeasonEnd)
+          : 'SEASON COMPLETE'))
+      : formatWeekSpan(firstSimWeek, regularSeasonEnd)
+
+  const noGamesRemaining =
+    firstSimWeek > regularSeasonEnd || (liveActiveWeek === regularSeasonEnd && !teamHasCurrentWeekRem)
 
   return (
     <div className="team-detail-panel">
@@ -65,7 +101,7 @@ export function TeamBreakdownPanel({ team, lastScoredWeek, regularSeasonEnd }: T
         </div>
         {team.topRemainingProjectors.length === 0 ? (
           <p className="detail-empty">
-            {firstSimWeek > regularSeasonEnd ? 'Regular season complete — 0 regular-season weeks remaining.' : 'No remaining player projections available.'}
+            {noGamesRemaining ? 'Regular season complete — 0 regular-season games remaining.' : 'No remaining player projections available.'}
           </p>
         ) : (
           <ul className="detail-player-list">
@@ -82,7 +118,9 @@ export function TeamBreakdownPanel({ team, lastScoredWeek, regularSeasonEnd }: T
                       )}
                     </div>
                     <span className="detail-player-sub">
-                      {player.projectedWeeksStarted} proj start{player.projectedWeeksStarted === 1 ? '' : 's'}
+                      {player.projectedWeeksStarted > 0
+                        ? `${player.projectedWeeksStarted} proj start${player.projectedWeeksStarted === 1 ? '' : 's'}${player.hasInProgressStart ? ' + live rem' : ''}`
+                        : (player.hasInProgressStart ? 'Live game remaining' : '0 proj starts')}
                       {player.projectedTotalPoints > player.projectedStarterPoints + 0.5
                         ? ` · ${formatPts(player.projectedTotalPoints)} total proj`
                         : ''}
